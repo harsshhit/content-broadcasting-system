@@ -1,0 +1,233 @@
+========================================================
+  CONTENT BROADCASTING SYSTEM – ARCHITECTURE NOTES
+========================================================
+
+1. AUTHENTICATION & RBAC FLOW
+------------------------------
+- JWT (JSON Web Tokens) are used for stateless authentication.
+- On login, the server signs a token containing { id, email, role } using a
+  secret key (JWT_SECRET env var). Token expiry defaults to 24 hours.
+- Every protected route passes through the `authenticate` middleware, which:
+    1. Extracts the Bearer token from the Authorization header.
+    2. Verifies signature and expiry via jsonwebtoken.
+    3. Re-fetches the user row from PostgreSQL to confirm they still exist.
+    4. Attaches the user object to `req.user`.
+- Role-Based Access Control is enforced by the `authorize(...roles)` middleware
+  factory, called after `authenticate`. It checks req.user.role against the
+  allowed roles for that route and returns 403 if the role doesn't match.
+- Role separation summary:
+    Teacher:   upload, view own content, delete own pending content
+    Principal: view all content, approve/reject content, list teachers
+    Public:    GET /content/live/:teacherId (no auth required)
+
+
+2. SUBJECT-BASED SYSTEM DESIGN
+--------------------------------
+- Content is tagged with a `subject` field (e.g., "Maths", "Science").
+- Each teacher+subject pair is tracked in the `content_slots` table (one row
+  per unique combination). This acts as the "channel" for a subject's rotation.
+- The `content_schedule` table links content items to a slot with a
+  `rotation_order` and `duration`. When a teacher uploads content, the system
+  automatically creates/reuses their slot and appends the item to the rotation.
+- Subject names are normalised to lowercase for comparisons to avoid case
+  mismatches (e.g., "Maths" == "maths" == "MATHS").
+
+
+3. UPLOAD HANDLING APPROACH
+-----------------------------
+- Multer (Node.js middleware) handles multipart/form-data uploads.
+- Files are stored locally under: uploads/<teacher_uuid>/<timestamp>-<random>.<ext>
+- Validation is two-layer:
+    a) fileFilter – rejects non-image mimetypes before any disk write.
+    b) limits.fileSize – enforces the 10 MB cap at the stream level.
+- The file's disk path is stored in content.file_path for future deletion.
+  A public URL path is stored in content.file_url for client access.
+- Uploaded files are served as static assets at /uploads/* via Express.
+- If validation fails after file write, the file is deleted from disk immediately.
+- BONUS: S3 integration can be added by swapping the Multer storage engine to
+  multer-s3 and storing the S3 URL in file_url. The rest of the system stays
+  the same.
+
+
+4. APPROVAL WORKFLOW DESIGN
+-----------------------------
+Content lifecycle: uploaded → pending → approved | rejected
+
+- Teachers upload content; it immediately enters `pending` status.
+- Only users with role='principal' can call PATCH /content/:id/approve.
+- The `action` field must be either "approve" or "reject".
+- Rejection requires a `rejection_reason` string (enforced by validator).
+- Only `pending` content can be approved/rejected; reprocessing is blocked
+  with a 400 error.
+- On approval: approved_by, approved_at are stamped.
+- On rejection: rejection_reason is saved; it is visible to the teacher via
+  GET /content/my.
+- Even after approval, content only broadcasts if it falls within the
+  teacher-defined start_time / end_time window.
+
+
+5. SCHEDULING / ROTATION LOGIC (VERY IMPORTANT)
+--------------------------------------------------
+The scheduling engine is stateless and deterministic. No crons, no timers.
+
+Core algorithm (in src/services/scheduling.service.js):
+
+Step 1 – Fetch eligible content:
+  Query content where:
+    - uploaded_by = teacher_id
+    - subject matches (case-insensitive)
+    - status = 'approved'
+    - start_time <= NOW() AND end_time > NOW()
+  Results ordered by rotation_order ASC.
+
+Step 2 – Compute total cycle length:
+  totalCycleSeconds = SUM(item.duration * 60) for all eligible items.
+
+Step 3 – Determine position in cycle:
+  nowSeconds = Math.floor(Date.now() / 1000)  [Unix epoch seconds]
+  positionInCycle = nowSeconds % totalCycleSeconds
+
+  This gives a value in [0, totalCycleSeconds) that repeats continuously,
+  independently of when the server started or restarted.
+
+Step 4 – Walk the rotation:
+  Iterate items in rotation_order. Accumulate elapsed seconds. The first
+  item where positionInCycle < elapsed + itemDurationSeconds is the active one.
+
+Example (3 items: A=5min, B=5min, C=10min → cycle=20min=1200s):
+  If nowSeconds % 1200 = 0..299  → Item A is live
+  If nowSeconds % 1200 = 300..599 → Item B is live
+  If nowSeconds % 1200 = 600..1199 → Item C is live
+
+Benefits of this approach:
+  - No state stored between requests (horizontally scalable).
+  - Consistent across restarts and multiple server instances.
+  - Adding/removing content from a slot rebalances immediately.
+  - No background jobs or timers needed.
+
+The API response also returns `seconds_remaining_in_slot` so polling clients
+can know exactly when to refresh.
+
+Edge Cases Handled:
+  - No approved content → returns { message: "No content available" }
+  - Approved but outside time window → not included in query, returns empty
+  - Empty subject query → returns all active subjects for that teacher
+  - Invalid/unknown teacher ID → returns "No content available" (not an error)
+  - Invalid subject → returns empty (not an error, per spec)
+
+
+6. DATABASE DESIGN DECISIONS
+------------------------------
+Tables:
+  users            – stores both principals and teachers (role discriminator)
+  content          – stores uploaded content with full lifecycle fields
+  content_slots    – one row per teacher+subject pair; acts as a "channel"
+  content_schedule – links content to a slot with rotation_order and duration
+
+Key decisions:
+  - UUIDs as primary keys: avoids enumeration attacks on the public API.
+  - gen_random_uuid() used server-side for ID generation (PostgreSQL 13+).
+  - content.start_time / end_time are nullable: NULL means not scheduled,
+    matching the spec ("without start_time/end_time → content is not active").
+  - content.rotation_duration stored on content for teacher's intent; the
+    schedule table's `duration` column is the effective scheduling value.
+  - Composite UNIQUE on content_slots(teacher_id, subject) ensures one slot
+    per teacher per subject.
+  - content_schedule has UNIQUE(content_id, slot_id) for idempotent upserts.
+  - Indexes on status, subject, uploaded_by, and time window columns for
+    query performance at scale.
+
+
+7. FOLDER STRUCTURE
+---------------------
+src/
+  app.js                  – Express app bootstrap, middleware, route mounting
+  config/
+    database.js           – PostgreSQL connection pool (pg)
+    swagger.js            – OpenAPI 3.0 spec config
+  controllers/
+    auth.controller.js    – Register, login, profile
+    content.controller.js – Upload, list, approve/reject, delete
+    broadcast.controller.js – Public live content endpoint
+    user.controller.js    – Teacher listing, slot inspection
+  routes/
+    auth.routes.js        – /auth/*
+    content.routes.js     – /content/*  (includes /content/live/:id)
+    user.routes.js        – /users/*
+  services/
+    auth.service.js       – Registration, login, password hashing
+    content.service.js    – Upload orchestration, approval business logic
+    scheduling.service.js – Core rotation algorithm (stateless)
+  middlewares/
+    auth.middleware.js    – JWT verification, RBAC authorize()
+    upload.middleware.js  – Multer config, file type/size validation
+    validation.middleware.js – express-validator rule sets
+    rateLimiter.middleware.js – express-rate-limit configs
+  models/
+    user.model.js         – DB queries for users table
+    content.model.js      – DB queries for content table
+    schedule.model.js     – DB queries for slots and schedule tables
+  utils/
+    jwt.js                – Token generation and verification
+    response.js           – Standardised API response helpers
+    migrate.js            – DDL migration runner
+    seed.js               – Demo data seeder
+uploads/                  – Local file storage (gitignored)
+
+
+8. MIDDLEWARE USAGE
+--------------------
+Request flow for a protected route:
+  [Request] → generalLimiter → cors → express.json
+            → authenticate (JWT check + user lookup)
+            → authorize('teacher') (role check)
+            → uploadSingle('file') (multer, for upload routes)
+            → [validation rules] → validate()
+            → Controller → Service → Model → DB
+            → [Response]
+
+Public broadcasting route:
+  [Request] → publicApiLimiter (60 req/min) → teacherIdRule → validate()
+            → BroadcastController → SchedulingService → ContentModel → DB
+            → [Response]
+
+
+9. SCALABILITY APPROACH
+-------------------------
+Current:
+  - Stateless JWT: any instance can serve any request.
+  - Connection pooling (max 20) via node-postgres Pool.
+  - Rate limiting at the middleware level.
+  - Rotation algorithm is O(n) in number of active content items (typically small).
+
+Horizontal Scaling:
+  - The scheduling algorithm has no shared state. Multiple app instances
+    behind a load balancer will return identical results for the same moment.
+  - DB connections are pooled per instance; use PgBouncer in front of Postgres
+    for very high concurrency.
+
+Redis Caching (Bonus):
+  - Cache GET /content/live/:teacherId responses with a short TTL (e.g., 30s).
+  - Cache key: `live:{teacherId}:{subject}`.
+  - Invalidate on any content approval/rejection.
+  - This eliminates DB hits for the highest-frequency endpoint (student polls).
+
+Queue-based Upload Processing (Future):
+  - For large files or S3 uploads, offload to a job queue (e.g., BullMQ + Redis).
+  - Return a job ID immediately; client polls for completion.
+
+CDN for Files:
+  - Replace local /uploads with S3 + CloudFront for low-latency global delivery.
+  - Swap Multer storage engine; no other code changes needed.
+
+Database Read Replicas:
+  - Route all SELECT queries (especially /content/live) to a read replica.
+  - Write queries (INSERT, UPDATE, DELETE) stay on primary.
+
+Analytics (Bonus):
+  - Track content view events in a separate analytics table or stream to a
+    time-series DB (e.g., TimescaleDB) for subject-level reporting.
+
+========================================================
+  END OF ARCHITECTURE NOTES
+========================================================
